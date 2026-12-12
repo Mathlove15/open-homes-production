@@ -1,0 +1,71 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - name: Run Lighthouse CI
+        run: |
+          npm install --global @lhci/cli@0.14.x
+          lhci autorun --config=./lighthouserc.json
+  build-and-audit:
+    needs: client
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      POSTGRES_USER: ci_user
+      POSTGRES_PASSWORD: ci_only_password
+      POSTGRES_DB: real_estate_ci
+      DATABASE_URL: postgres://ci_user:ci_only_password@db:5432/real_estate_ci
+      FRONTEND_URL: http://localhost
+      ADMIN_API_KEY: ci-only-placeholder
+      BASE_URL: http://localhost
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build and start production stack
+        run: docker compose -f docker-compose.prod.yml up --build -d
+
+      - name: Wait for API health
+        run: |
+          for attempt in {1..30}; do
+            if curl -fsS --max-time 3 http://localhost:5002/health; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "API did not become healthy in time"
+          exit 1
+
+      - name: Run Playwright accessibility tests
+        working-directory: client
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run test:a11y
+
+      - name: Show container logs on failure
+        if: ${{ failure() }}
+        run: docker compose -f docker-compose.prod.yml logs --no-color --tail=100
+
+      - name: Stop CI containers
+        if: ${{ always() }}
+        run: docker compose -f docker-compose.prod.yml down -v
